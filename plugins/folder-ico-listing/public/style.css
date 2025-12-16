@@ -1,0 +1,8 @@
+/* Inserted per-folder icon */
+ul.dir li .hfs-folder-ico {
+  width: 1.25em;
+  height: 1.25em;
+  object-fit: contain;
+  vertical-align: -0.2em;
+  margin-right: 0.55em;
+}

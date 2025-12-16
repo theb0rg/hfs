@@ -30,10 +30,15 @@ Prometheus is a common choice; this plugin exposes a `/metrics` endpoint that Pr
 ## Configuration
 - `metrics_path` (default `/metrics`)
 - `localhost_only` (default `true`) — only allow scraping from localhost.
+- `export_client_ip` (default `false`) — export per-client metrics (HIGH CARDINALITY).
+- `client_ip_mode` (default `hash`) — `hash` (recommended) or `raw` (privacy risk).
+- `client_ip_hash_salt` (default empty) — optional salt for the hash mode.
+- `max_client_ip_series` (default `1000`) — cap number of client series (LRU eviction).
 
 ## Security / privacy
 - Metrics can expose operational info. Default is localhost-only.
 - If remote scraping is required, prefer placing `/metrics` behind a reverse proxy with auth or IP allow-list.
+ - Exporting client identifiers (especially raw IPs) is a privacy risk and can overload Prometheus due to high cardinality. Keep this disabled unless you understand the impact.
 
 ## Future metrics ideas
 - Active connections by account/IP, active downloads by type, per-status-code histograms.

@@ -5,10 +5,23 @@ exports.apiRequired = 8.89 // for consistent ctx.state signals
 exports.config = {
   metrics_path: { type: 'string', label: 'Metrics path', defaultValue: '/metrics' },
   localhost_only: { type: 'boolean', label: 'Allow only localhost', defaultValue: true },
+  export_client_ip: { type: 'boolean', label: 'Export per-client IP metrics (HIGH CARDINALITY)', defaultValue: false },
+  max_client_ip_series: { type: 'number', label: 'Max IP series to keep (LRU eviction)', min: 0, defaultValue: 1000 },
+  client_ip_mode: {
+    type: 'select',
+    label: 'Client IP label mode',
+    options: [
+      { value: 'raw', label: 'raw (privacy risk)' },
+      { value: 'hash', label: 'hash (recommended)' },
+    ],
+    defaultValue: 'hash',
+  },
+  client_ip_hash_salt: { type: 'string', label: 'Optional salt for IP hashing', defaultValue: '' },
 }
 
 exports.init = api => {
   const { isLocalHost } = api.require('./misc')
+  const crypto = api.require('crypto')
 
   const startedAt = Date.now()
 
@@ -19,9 +32,40 @@ exports.init = api => {
   let uploadBytesTotal = 0
 
   const requestsTotal = new Map() // key -> number
+  const downloadsByIpTotal = new Map() // ipLabel -> number
+  const downloadBytesByIpTotal = new Map() // ipLabel -> number
 
   function inc(map, key, by = 1) {
     map.set(key, (map.get(key) || 0) + by)
+  }
+
+  function getClientIpLabel(ctx) {
+    const ip = String((ctx && ctx.ip) || '').trim()
+    if (!ip) return ''
+    const mode = String(api.getConfig('client_ip_mode') || 'hash')
+    if (mode === 'raw') return ip
+    const salt = String(api.getConfig('client_ip_hash_salt') || '')
+    // short stable label to reduce cardinality impact a bit
+    return crypto.createHash('sha256').update(salt + ip).digest('hex').slice(0, 16)
+  }
+
+  function lruTouch(map, key) {
+    // Map preserves insertion order. Re-set moves key to the end (most recent).
+    const v = map.get(key)
+    if (v === undefined) return
+    map.delete(key)
+    map.set(key, v)
+  }
+
+  function lruEvictIfNeeded() {
+    const max = Number(api.getConfig('max_client_ip_series'))
+    if (!Number.isFinite(max) || max <= 0) return
+    while (downloadsByIpTotal.size > max) {
+      const oldest = downloadsByIpTotal.keys().next().value
+      if (oldest === undefined) break
+      downloadsByIpTotal.delete(oldest)
+      downloadBytesByIpTotal.delete(oldest)
+    }
   }
 
   function kindOf(ctx) {
@@ -100,6 +144,18 @@ exports.init = api => {
       lines.push(`hfs_requests_total${key} ${val}`)
     }
 
+    if (api.getConfig('export_client_ip')) {
+      lines.push('# HELP hfs_downloads_by_client_total Total downloads by client (HIGH CARDINALITY; label=client)')
+      lines.push('# TYPE hfs_downloads_by_client_total counter')
+      for (const [client, val] of downloadsByIpTotal.entries())
+        lines.push(`hfs_downloads_by_client_total{client=\"${client}\"} ${val}`)
+
+      lines.push('# HELP hfs_download_bytes_by_client_total Total download bytes by client (HIGH CARDINALITY; label=client)')
+      lines.push('# TYPE hfs_download_bytes_by_client_total counter')
+      for (const [client, val] of downloadBytesByIpTotal.entries())
+        lines.push(`hfs_download_bytes_by_client_total{client=\"${client}\"} ${val}`)
+    }
+
     return lines.join('\n') + '\n'
   }
 
@@ -133,7 +189,19 @@ exports.init = api => {
           const done = ctx.state && ctx.state.completed
           const finalize = () => {
             downloadsTotal++
-            downloadBytesTotal += maybeGetResponseBytes(ctx)
+            const bytes = maybeGetResponseBytes(ctx)
+            downloadBytesTotal += bytes
+
+            if (api.getConfig('export_client_ip')) {
+              const client = getClientIpLabel(ctx)
+              if (client) {
+                inc(downloadsByIpTotal, client, 1)
+                inc(downloadBytesByIpTotal, client, bytes)
+                lruTouch(downloadsByIpTotal, client)
+                lruTouch(downloadBytesByIpTotal, client)
+                lruEvictIfNeeded()
+              }
+            }
             activeTransfers = Math.max(0, activeTransfers - 1)
           }
           if (done && typeof done.then === 'function') done.then(finalize, finalize)

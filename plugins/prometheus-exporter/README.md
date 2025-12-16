@@ -30,6 +30,7 @@ Prometheus is a common choice; this plugin exposes a `/metrics` endpoint that Pr
 ## Configuration
 - `metrics_path` (default `/metrics`)
 - `localhost_only` (default `true`) — only allow scraping from localhost.
+- `allow_nets` (default empty) — comma-separated CIDRs or IPs allowed to scrape when `localhost_only` is false.
 - `export_client_ip` (default `false`) — export per-client metrics (HIGH CARDINALITY).
 - `client_ip_mode` (default `hash`) — `hash` (recommended) or `raw` (privacy risk).
 - `client_ip_hash_salt` (default empty) — optional salt for the hash mode.

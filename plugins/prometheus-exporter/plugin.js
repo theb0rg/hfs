@@ -5,6 +5,7 @@ exports.apiRequired = 8.89 // for consistent ctx.state signals
 exports.config = {
   metrics_path: { type: 'string', label: 'Metrics path', defaultValue: '/metrics' },
   localhost_only: { type: 'boolean', label: 'Allow only localhost', defaultValue: true },
+  allow_nets: { type: 'string', label: 'Allowed client networks for metrics (comma-separated CIDRs)', defaultValue: '' },
   export_client_ip: { type: 'boolean', label: 'Export per-client IP metrics (HIGH CARDINALITY)', defaultValue: false },
   max_client_ip_series: { type: 'number', label: 'Max IP series to keep (LRU eviction)', min: 0, defaultValue: 1000 },
   client_ip_mode: {
@@ -35,12 +36,32 @@ exports.init = api => {
   const downloadsByIpTotal = new Map() // ipLabel -> number
   const downloadBytesByIpTotal = new Map() // ipLabel -> number
 
+  function normalizeIp(ip) {
+    // Normalize common forms:
+    // - "1.2.3.4:5678" -> "1.2.3.4"
+    // - "[::1]:5678" -> "::1"
+    // - "[2001:db8::1]" -> "2001:db8::1"
+    let s = String(ip || '').trim()
+    if (!s) return ''
+    if (s[0] === '[') {
+      const end = s.indexOf(']')
+      if (end > 0) s = s.slice(1, end)
+      return s
+    }
+    // If it looks like IPv4:port, strip port
+    if (s.includes('.') && s.includes(':')) {
+      const m = /^(\d{1,3}(?:\.\d{1,3}){3}):(\d+)$/.exec(s)
+      if (m) return m[1]
+    }
+    return s
+  }
+
   function inc(map, key, by = 1) {
     map.set(key, (map.get(key) || 0) + by)
   }
 
   function getClientIpLabel(ctx) {
-    const ip = String((ctx && ctx.ip) || '').trim()
+    const ip = normalizeIp(String((ctx && ctx.ip) || '').trim())
     if (!ip) return ''
     const mode = String(api.getConfig('client_ip_mode') || 'hash')
     if (mode === 'raw') return ip
@@ -103,9 +124,10 @@ exports.init = api => {
   function isUpload(ctx) {
     if (!ctx) return false
     const m = (ctx.method || '').toUpperCase()
-    if (m !== 'PUT' && m !== 'POST') return false
+    // HFS uploads are PUT to a file path. Avoid counting API POSTs as uploads.
+    if (m !== 'PUT') return false
     if (ctx.status >= 300) return false
-    // HFS uses PUT for upload, but keep POST too (future-proof)
+    if (ctx.path && ctx.path.startsWith(api.Const.SPECIAL_URI)) return false
     return true
   }
 
@@ -159,6 +181,45 @@ exports.init = api => {
     return lines.join('\n') + '\n'
   }
 
+  function parseAllowNets() {
+    const raw = String(api.getConfig('allow_nets') || '').trim()
+    if (!raw) return []
+    return raw.split(',').map(s => s.trim()).filter(Boolean)
+  }
+
+  function ipv4ToInt(ip) {
+    const parts = ip.split('.')
+    if (parts.length !== 4) return null
+    let n = 0
+    for (const p of parts) {
+      if (!p || p.length > 3) return null
+      const v = Number(p)
+      if (!Number.isInteger(v) || v < 0 || v > 255) return null
+      n = (n << 8) | v
+    }
+    return n >>> 0
+  }
+
+  function ipAllowed(ctx) {
+    const nets = parseAllowNets()
+    if (!nets.length) return true // empty means allow all (use with care)
+    const ip = normalizeIp(String((ctx && ctx.ip) || '').trim())
+    const ip4 = ipv4ToInt(ip)
+    for (const net of nets) {
+      // exact match
+      if (net === ip) return true
+      // CIDR v4
+      const m = /^(\d{1,3}(?:\.\d{1,3}){3})\/(\d{1,2})$/.exec(net)
+      if (!m || ip4 === null) continue
+      const base = ipv4ToInt(m[1])
+      const bits = Number(m[2])
+      if (base === null || !Number.isInteger(bits) || bits < 0 || bits > 32) continue
+      const mask = bits === 0 ? 0 : (0xffffffff << (32 - bits)) >>> 0
+      if ((ip4 & mask) === (base & mask)) return true
+    }
+    return false
+  }
+
   return {
     middleware: ctx => () => {
       const metricsPath = api.getConfig('metrics_path') || '/metrics'
@@ -166,6 +227,11 @@ exports.init = api => {
       // Serve metrics early
       if (ctx.path === metricsPath) {
         if (api.getConfig('localhost_only') && !isLocalHost(ctx)) {
+          ctx.status = 403
+          ctx.body = 'forbidden\n'
+          return ctx.stop()
+        }
+        if (!api.getConfig('localhost_only') && !ipAllowed(ctx)) {
           ctx.status = 403
           ctx.body = 'forbidden\n'
           return ctx.stop()
